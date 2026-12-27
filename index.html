@@ -100,6 +100,16 @@
   .seg button[aria-pressed="true"]{ background:var(--accent); color:var(--accent-ink); }
   body.in-ar .seg{ background:rgba(255,255,255,.14); }
 
+  #walkBtn{
+    width:100%; border:1.5px solid var(--line); background:transparent; color:inherit; cursor:pointer;
+    font:inherit; font-size:14px; font-weight:700; padding:10px 12px; border-radius:14px;
+    min-height:44px; margin-bottom:9px;
+  }
+  #walkBtn[aria-pressed="true"]{ background:var(--accent); border-color:var(--accent); color:var(--accent-ink); }
+  #walkBtn:disabled{ opacity:.45; cursor:not-allowed; }
+  body.in-ar #walkBtn{ border-color:rgba(255,255,255,.35); }
+  body.in-ar #walkBtn[aria-pressed="true"]{ border-color:var(--accent); }
+
   .row{ display:flex; gap:10px; }
   #arBtn{
     flex:1; border:0; cursor:pointer; font:inherit;
@@ -160,7 +170,7 @@
   <section class="panel" aria-label="操作パネル">
     <h1>みーちゃんVR テスト</h1>
     <p class="lead">
-      「AR開始」→<strong>地面に向けてゆっくり動かして</strong>、照準が出たら<strong>タップで配置</strong>。
+      「AR開始」→<strong>地面に向けてゆっくり動かして</strong>、照準が出たら<strong>タップで配置</strong>。キャラはその場で歩くよ。
     </p>
 
     <ul class="checks" aria-label="対応チェック">
@@ -171,9 +181,11 @@
     </ul>
 
     <div class="seg" role="group" aria-label="置くオブジェクト">
-      <button id="segCube" aria-pressed="true">1mの立方体</button>
-      <button id="segChara" aria-pressed="false">140cmキャラ代わり</button>
+      <button id="segCube" aria-pressed="false">1mの立方体</button>
+      <button id="segChara" aria-pressed="true">140cmキャラ代わり</button>
     </div>
+
+    <button id="walkBtn" aria-pressed="true">歩いているよ（タップで止まる）</button>
 
     <div class="row">
       <button id="arBtn" disabled>対応を確認中…</button>
@@ -380,78 +392,126 @@
     return grp;
   }
 
-  /* ---------- placeable: 140cm character stand-in ---------- */
+  /* ---------- placeable: 140cm character stand-in (jointed, walks) ---------- */
+  /* 部品ごとに回転軸（ピボット）を持たせ、歩行ポーズを流し込む構成。
+     将来VRMAの回転データを流すときも、この軸がそのまま使える。
+     座標は従来モデルと同じ（原点=地面中心、頭頂=1.40m、前方=+z）。 */
   function makeChara(){
     var grp = new THREE.Group();
     var skin = mat(0xffe3d0, 0.6), hairM = mat(0x4a2f28, 0.75),
         dressM = mat(0x2e2438, 0.7), whiteM = mat(0xffffff, 0.8),
         pinkM = mat(0xe5487c, 0.55), shoeM = mat(0x1d1626, 0.45);
 
-    /* shoes + legs */
-    [-0.11, 0.11].forEach(function(x){
-      var shoe = shadowed(new THREE.Mesh(new THREE.SphereGeometry(0.085, 20, 14), shoeM));
-      shoe.scale.set(1, 0.55, 1.5); shoe.position.set(x, 0.045, 0.05);
-      grp.add(shoe);
-      var leg = shadowed(new THREE.Mesh(new THREE.CapsuleGeometry(0.055, 0.22, 6, 14), whiteM));
-      leg.position.set(x, 0.24, 0);
-      grp.add(leg);
-    });
-    /* flared dress (gothic lolita-ish) */
+    function pivot(parent, x, y, z){
+      var p = new THREE.Group();
+      p.position.set(x, y, z);
+      parent.add(p);
+      return p;
+    }
+
+    var body = pivot(grp, 0, 0, 0);        /* 上下動・体重移動 */
+    var hips = pivot(body, 0, 0.72, 0);    /* 腰のひねり */
+
+    /* flared dress (gothic lolita-ish), sways from the waist */
+    var skirtPivot = pivot(hips, 0, 0.06, 0);            /* ウエスト y=0.78 */
     var skirt = shadowed(new THREE.Mesh(new THREE.CylinderGeometry(0.17, 0.36, 0.46, 28, 1, true), dressM));
-    skirt.position.y = 0.58;
-    grp.add(skirt);
+    skirt.position.y = -0.20;                            /* 中心 y=0.58 */
+    skirtPivot.add(skirt);
     var hem = new THREE.Mesh(new THREE.TorusGeometry(0.355, 0.022, 10, 36), whiteM);
-    hem.rotation.x = Math.PI/2; hem.position.y = 0.355;
-    grp.add(hem);
+    hem.rotation.x = Math.PI/2;
+    hem.position.y = -0.425;                             /* y=0.355 */
+    skirtPivot.add(hem);
+
+    /* legs: hip pivot -> thigh -> knee pivot -> shin + shoe */
+    function makeLeg(side){                              /* side: -1 left, +1 right */
+      var hip = pivot(hips, side * 0.11, -0.32, 0);      /* 股関節 y=0.40 */
+      var thigh = shadowed(new THREE.Mesh(new THREE.CapsuleGeometry(0.055, 0.10, 6, 14), whiteM));
+      thigh.position.y = -0.09;
+      hip.add(thigh);
+      var knee = pivot(hip, 0, -0.18, 0);                 /* 膝 y=0.22 */
+      var shin = shadowed(new THREE.Mesh(new THREE.CapsuleGeometry(0.05, 0.08, 6, 14), whiteM));
+      shin.position.y = -0.08;
+      knee.add(shin);
+      var shoe = shadowed(new THREE.Mesh(new THREE.SphereGeometry(0.085, 20, 14), shoeM));
+      shoe.scale.set(1, 0.55, 1.5);
+      shoe.position.set(0, -0.175, 0.05);                /* y=0.045 */
+      knee.add(shoe);
+      return { hip: hip, knee: knee };
+    }
+    var legL = makeLeg(-1), legR = makeLeg(1);
+
+    /* chest: counter-twists against the hips */
+    var chest = pivot(hips, 0, 0.20, 0);                 /* y=0.92 */
     var torso = shadowed(new THREE.Mesh(new THREE.CapsuleGeometry(0.165, 0.2, 8, 20), dressM));
-    torso.position.y = 0.86;
-    grp.add(torso);
+    torso.position.y = -0.06;                            /* 中心 y=0.86 */
+    chest.add(torso);
     var apron = new THREE.Mesh(new THREE.SphereGeometry(0.17, 20, 14), whiteM);
-    apron.scale.set(0.85, 1.05, 0.55); apron.position.set(0, 0.8, 0.1);
-    grp.add(apron);
+    apron.scale.set(0.85, 1.05, 0.55);
+    apron.position.set(0, -0.12, 0.1);                   /* y=0.80 */
+    chest.add(apron);
     var ribbon = new THREE.Mesh(new THREE.SphereGeometry(0.05, 14, 10), pinkM);
-    ribbon.scale.set(1.7, 0.8, 0.6); ribbon.position.set(0, 0.99, 0.17);
-    grp.add(ribbon);
-    /* arms */
-    [-1, 1].forEach(function(s){
-      var arm = shadowed(new THREE.Mesh(new THREE.CapsuleGeometry(0.05, 0.3, 6, 14), skin));
-      arm.position.set(s * 0.24, 0.78, 0);
-      arm.rotation.z = s * 0.32;
-      grp.add(arm);
+    ribbon.scale.set(1.7, 0.8, 0.6);
+    ribbon.position.set(0, 0.07, 0.17);                  /* y=0.99 */
+    chest.add(ribbon);
+
+    /* arms: shoulder pivot -> upper arm -> elbow pivot -> forearm + hand */
+    function makeArm(side){
+      var shoulder = pivot(chest, side * 0.20, 0.03, 0); /* 肩 y=0.95 */
       var puff = shadowed(new THREE.Mesh(new THREE.SphereGeometry(0.085, 16, 12), dressM));
-      puff.position.set(s * 0.2, 0.95, 0);
-      grp.add(puff);
-    });
-    /* head: top of head = exactly 1.40m */
+      shoulder.add(puff);
+      var upper = shadowed(new THREE.Mesh(new THREE.CapsuleGeometry(0.05, 0.09, 6, 14), skin));
+      upper.position.y = -0.095;
+      shoulder.add(upper);
+      var elbow = pivot(shoulder, 0, -0.19, 0);          /* 肘 y=0.76 */
+      var fore = shadowed(new THREE.Mesh(new THREE.CapsuleGeometry(0.045, 0.08, 6, 14), skin));
+      fore.position.y = -0.085;
+      elbow.add(fore);
+      var hand = shadowed(new THREE.Mesh(new THREE.SphereGeometry(0.05, 14, 10), skin));
+      hand.position.y = -0.18;                           /* 手 y=0.58 */
+      elbow.add(hand);
+      return { shoulder: shoulder, elbow: elbow, side: side };
+    }
+    var armL = makeArm(-1), armR = makeArm(1);
+
+    /* head on a neck pivot: top of head = exactly 1.40m at rest */
+    var neck = pivot(chest, 0, 0.10, 0);                 /* 首 y=1.02 */
     var head = shadowed(new THREE.Mesh(new THREE.SphereGeometry(0.26, 32, 24), skin));
-    head.position.y = 1.14;
-    grp.add(head);
-    /* hair cap + twin tails, kept under 1.40m */
+    head.position.y = 0.12;                              /* 中心 y=1.14 */
+    neck.add(head);
     var hair = new THREE.Mesh(
       new THREE.SphereGeometry(0.275, 32, 20, 0, Math.PI*2, 0, Math.PI*0.58), hairM
     );
-    hair.position.set(0, 1.155, -0.02);
+    hair.position.set(0, 0.135, -0.02);
     hair.rotation.x = -0.28;
     hair.scale.y = 0.92;
-    grp.add(hair);
-    [-1, 1].forEach(function(s){
+    neck.add(hair);
+    function makeTail(side){
+      var p = pivot(neck, side * 0.24, 0.12, -0.04);     /* ツインテールの付け根 */
       var tail = shadowed(new THREE.Mesh(new THREE.CapsuleGeometry(0.085, 0.42, 6, 14), hairM));
-      tail.position.set(s * 0.27, 0.92, -0.04);
-      tail.rotation.z = s * 0.14;
-      grp.add(tail);
-    });
+      tail.position.set(side * 0.03, -0.22, 0);
+      p.add(tail);
+      return p;
+    }
+    var tailL = makeTail(-1), tailR = makeTail(1);
     /* eyes + cheeks */
     [-0.095, 0.095].forEach(function(x){
       var eye = new THREE.Mesh(new THREE.SphereGeometry(0.028, 12, 10), mat(0x2a1a20, 0.3));
-      eye.scale.set(0.8, 1.5, 0.5); eye.position.set(x, 1.13, 0.242);
-      grp.add(eye);
+      eye.scale.set(0.8, 1.5, 0.5);
+      eye.position.set(x, 0.11, 0.242);                  /* y=1.13 */
+      neck.add(eye);
       var cheek = new THREE.Mesh(new THREE.SphereGeometry(0.038, 12, 10),
         new THREE.MeshBasicMaterial({ color: 0xffa8c2, transparent: true, opacity: 0.75 }));
-      cheek.scale.set(1.2, 0.7, 0.3); cheek.position.set(x * 1.75, 1.045, 0.215);
-      grp.add(cheek);
+      cheek.scale.set(1.2, 0.7, 0.3);
+      cheek.position.set(x * 1.75, 0.025, 0.215);        /* y=1.045 */
+      neck.add(cheek);
     });
+
     grp.add(blobShadow(0.5));
     grp.add(makeRuler(1.4, "140cm"));
+    grp.userData.rig = {
+      body: body, hips: hips, chest: chest, neck: neck, skirt: skirtPivot,
+      legL: legL, legR: legR, armL: armL, armR: armR, tailL: tailL, tailR: tailR
+    };
     return grp;
   }
 
@@ -464,10 +524,72 @@
   var placedInAR = false;     /* true once user taps in AR */
   var placedPos = new THREE.Vector3();
 
+  /* ---------- walk animation: 1.2s cycle (2 steps), in place ---------- */
+  var WALK_PERIOD = 1.2;
+  var walking = !(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  var walkBlend = walking ? 1 : 0;   /* eases 0..1 so start/stop is smooth */
+  var walkPhase = 0;
+
+  function syncWalkBtn(){
+    var btn = $("walkBtn");
+    btn.setAttribute("aria-pressed", walking ? "true" : "false");
+    btn.textContent = walking ? "歩いているよ（タップで止まる）" : "止まっているよ（タップで歩く）";
+  }
+  $("walkBtn").addEventListener("click", function(){
+    walking = !walking;
+    syncWalkBtn();
+    log("歩行アニメ: " + (walking ? "ON" : "OFF"));
+  });
+  syncWalkBtn();
+
+  var DEG = Math.PI / 180;
+  function applyWalkPose(rig, phase, b){
+    var s = Math.sin(phase);
+    /* legs swing ±28°; knees bend up to ~45° while swinging through */
+    rig.legL.hip.rotation.x = -s * 28 * DEG * b;
+    rig.legR.hip.rotation.x =  s * 28 * DEG * b;
+    rig.legL.knee.rotation.x = 45 * DEG * Math.pow(Math.max(0, Math.cos(phase - 0.4)), 1.5) * b;
+    rig.legR.knee.rotation.x = 45 * DEG * Math.pow(Math.max(0, Math.cos(phase + Math.PI - 0.4)), 1.5) * b;
+    /* arms swing ±20°, opposite the legs; elbows bend more swinging forward */
+    rig.armL.shoulder.rotation.x =  s * 20 * DEG * b;
+    rig.armR.shoulder.rotation.x = -s * 20 * DEG * b;
+    rig.armL.shoulder.rotation.z = rig.armL.side * 0.22;
+    rig.armR.shoulder.rotation.z = rig.armR.side * 0.22;
+    rig.armL.elbow.rotation.x = -0.28 - 0.30 * Math.max(0, -s) * b;
+    rig.armR.elbow.rotation.x = -0.28 - 0.30 * Math.max(0,  s) * b;
+    /* hips and chest counter-twist; head steadies against them */
+    rig.hips.rotation.y = s * 8 * DEG * b;
+    rig.chest.rotation.y = -s * 6 * DEG * b;
+    rig.neck.rotation.y = s * 3 * DEG * b;
+    rig.neck.rotation.x = Math.cos(2 * phase) * 2 * DEG * b;
+    /* body bob ±2.5cm (twice per cycle) plus a little weight shift */
+    rig.body.position.y = -0.025 * Math.cos(2 * phase) * b;
+    rig.body.position.x = s * 0.015 * b;
+    rig.body.rotation.z = s * 2.5 * DEG * b;
+    /* skirt and twin-tails sway with a slight lag */
+    rig.skirt.rotation.z = -s * 3.5 * DEG * b;
+    rig.skirt.rotation.x = Math.cos(2 * phase - 0.6) * 2 * DEG * b;
+    var tailSway = Math.sin(2 * phase - 0.9) * 6 * DEG * b;
+    var tailFlare = Math.cos(2 * phase - 0.9) * 3 * DEG * b;
+    rig.tailL.rotation.x = tailSway;
+    rig.tailR.rotation.x = tailSway;
+    rig.tailL.rotation.z = -0.14 - tailFlare;
+    rig.tailR.rotation.z =  0.14 + tailFlare;
+  }
+
+  function updateWalk(dt){
+    var target = walking ? 1 : 0;
+    walkBlend += (target - walkBlend) * Math.min(1, dt * 4);
+    if (Math.abs(target - walkBlend) < 0.001) walkBlend = target;
+    walkPhase = (walkPhase + dt * Math.PI * 2 / WALK_PERIOD) % (Math.PI * 2);
+    if (placed && placed.userData.rig) applyWalkPose(placed.userData.rig, walkPhase, walkBlend);
+  }
+
   function setKind(kind){
     currentKind = kind;
     $("segCube").setAttribute("aria-pressed", kind === "cube" ? "true" : "false");
     $("segChara").setAttribute("aria-pressed", kind === "chara" ? "true" : "false");
+    $("walkBtn").disabled = kind !== "chara";
     if (placed) scene.remove(placed);
     placed = PLACEABLES[kind].build();
     placed.position.copy(placedPos);
@@ -477,7 +599,7 @@
   }
   $("segCube").addEventListener("click", function(){ setKind("cube"); });
   $("segChara").addEventListener("click", function(){ setKind("chara"); });
-  setKind("cube");
+  setKind("chara");
 
   /* ---------- reticle ---------- */
   var reticle = new THREE.Group();
@@ -708,8 +830,12 @@
 
   /* ---------- render loop ---------- */
   var camWorld = new THREE.Vector3();
+  var lastFrameT = 0;
   renderer.setAnimationLoop(function(time, frame){
     try {
+      var dt = lastFrameT ? Math.min(0.05, (time - lastFrameT) / 1000) : 0.016;
+      lastFrameT = time;
+      updateWalk(dt);
       if (frame && renderer.xr.isPresenting){
         var session = renderer.xr.getSession();
         var refSpace = renderer.xr.getReferenceSpace();

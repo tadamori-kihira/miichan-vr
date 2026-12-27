@@ -134,6 +134,8 @@
   #fallbackMsg.show{ display:block; }
   #previewHint{ margin:8px 0 0; font-size:12px; color:var(--sub); text-align:center; }
   body.in-ar #previewHint{ display:none; }
+  #modelStatus{ margin:0 0 9px; font-size:12.5px; font-weight:700; color:var(--sub); text-align:center; min-height:1.2em; }
+  body.in-ar #modelStatus{ color:#d8cde6; }
 
   #diagWrap{ margin-top:6px; }
   #diagWrap summary{
@@ -182,8 +184,9 @@
 
     <div class="seg" role="group" aria-label="置くオブジェクト">
       <button id="segCube" aria-pressed="false">1mの立方体</button>
-      <button id="segChara" aria-pressed="true">140cmキャラ代わり</button>
+      <button id="segChara" aria-pressed="true">みーちゃん 140cm</button>
     </div>
+    <p id="modelStatus" role="status">モデル読み込み中…</p>
 
     <button id="walkBtn" aria-pressed="true">歩いているよ（タップで止まる）</button>
 
@@ -506,8 +509,6 @@
       neck.add(cheek);
     });
 
-    grp.add(blobShadow(0.5));
-    grp.add(makeRuler(1.4, "140cm"));
     grp.userData.rig = {
       body: body, hips: hips, chest: chest, neck: neck, skirt: skirtPivot,
       legL: legL, legR: legR, armL: armL, armR: armR, tailL: tailL, tailR: tailR
@@ -515,9 +516,186 @@
     return grp;
   }
 
+  /* ---------- placeable: みーちゃん (VRM from ./miichan.vrm, primitive fallback) ---------- */
+  var vrm = { status: "idle", bones: null, rest: null, scale: 1 };
+  var charaHolder = null;   /* primitive or VRM wrapper goes in here */
+  var primitiveChara = null;
+
+  function setModelStatus(text){ $("modelStatus").textContent = text; }
+
+  function makeCharaContainer(){
+    var grp = new THREE.Group();
+    charaHolder = new THREE.Group();
+    grp.add(charaHolder);
+    primitiveChara = makeChara();
+    charaHolder.add(primitiveChara);
+    grp.add(blobShadow(0.5));
+    grp.add(makeRuler(1.4, "140cm"));
+    loadVRM();
+    return grp;
+  }
+
+  function vrmFail(reason){
+    vrm.status = "fallback";
+    log("VRM読み込み失敗: " + reason + " → 仮モデルで表示中");
+    setModelStatus("仮モデルで表示中（miichan.vrm を同じ場所に置いてね）");
+  }
+
+  function loadVRM(){
+    if (vrm.status !== "idle") return;
+    vrm.status = "loading";
+    setModelStatus("モデル読み込み中…");
+    if (!THREE.GLTFLoader){ vrmFail("GLTFLoaderが使えない"); return; }
+    log("miichan.vrm を読み込み中…");
+    fetch("miichan.vrm").then(function(resp){
+      if (!resp.ok) throw new Error("HTTP " + resp.status + "（miichan.vrm が見つからない）");
+      var total = parseInt(resp.headers.get("content-length") || "0", 10);
+      if (!resp.body || !resp.body.getReader) return resp.arrayBuffer();
+      var reader = resp.body.getReader();
+      var chunks = [], loaded = 0;
+      function pump(){
+        return reader.read().then(function(r){
+          if (r.done){
+            var buf = new Uint8Array(loaded), off = 0;
+            chunks.forEach(function(c){ buf.set(c, off); off += c.length; });
+            return buf.buffer;
+          }
+          chunks.push(r.value); loaded += r.value.length;
+          var mb = (loaded / 1048576).toFixed(1);
+          setModelStatus(total > 0
+            ? "モデル読み込み中… " + Math.min(100, Math.round(loaded / total * 100)) + "%（" + mb + "MB）"
+            : "モデル読み込み中… " + mb + "MB");
+          return pump();
+        });
+      }
+      return pump();
+    }).then(function(buffer){
+      log("miichan.vrm 取得OK（" + (buffer.byteLength / 1048576).toFixed(1) + "MB）。解析中…");
+      setModelStatus("モデル読み込み中…（解析中）");
+      new THREE.GLTFLoader().parse(buffer, "", function(gltf){
+        try { setupVRM(gltf); }
+        catch (err){ vrmFail("セットアップ失敗: " + ((err && err.message) || err)); }
+      }, function(err){
+        vrmFail("解析失敗: " + ((err && err.message) || err));
+      });
+    }).catch(function(err){
+      vrmFail((err && err.message) || String(err));
+    });
+  }
+
+  function setupVRM(gltf){
+    var json = gltf.parser && gltf.parser.json;
+    var ext = json && json.extensions && json.extensions.VRM;
+    if (!ext || !ext.humanoid || !ext.humanoid.humanBones){
+      throw new Error("VRM拡張（人型ボーン）が見つからない");
+    }
+    var meta = ext.meta || {};
+    log("VRM検出: 「" + (meta.title || "無題") + "」作者 " + (meta.author || "不明") +
+        " / 人型ボーン " + ext.humanoid.humanBones.length + "個");
+    var boneIndex = {};
+    ext.humanoid.humanBones.forEach(function(hb){ boneIndex[hb.bone] = hb.node; });
+    var names = ["hips","spine","chest","upperChest","neck","head",
+      "leftUpperArm","rightUpperArm","leftLowerArm","rightLowerArm",
+      "leftUpperLeg","rightUpperLeg","leftLowerLeg","rightLowerLeg",
+      "leftFoot","rightFoot","leftToes","rightToes"];
+    var jobs = names.filter(function(n){ return boneIndex[n] != null; }).map(function(n){
+      return gltf.parser.getDependency("node", boneIndex[n]).then(function(obj){
+        return { name: n, obj: obj };
+      });
+    });
+    Promise.all(jobs).then(function(pairs){
+      var bones = {}, rest = {};
+      pairs.forEach(function(p){
+        bones[p.name] = p.obj;
+        rest[p.name] = { pos: p.obj.position.clone(), rot: p.obj.rotation.clone() };
+      });
+      if (!bones.hips || !bones.head || !bones.leftUpperLeg || !bones.rightUpperLeg){
+        throw new Error("必須ボーンが不足している");
+      }
+      var model = gltf.scene;
+      model.traverse(function(o){
+        if (o.isMesh || o.isSkinnedMesh){ o.castShadow = true; o.frustumCulled = false; }
+      });
+      /* scale to exactly 1.40m, feet on the ground */
+      model.updateMatrixWorld(true);
+      var box = new THREE.Box3().setFromObject(model);
+      var size = box.getSize(new THREE.Vector3());
+      var scale = 1.4 / size.y;
+      vrm.scale = scale;
+      log("モデル実寸: 高さ " + size.y.toFixed(3) + "m → 1.40mに調整（倍率 " + scale.toFixed(3) + "）");
+      /* facing: VRM0 exports differ; detect from toes vs feet, front becomes +Z */
+      var flip = false;
+      if (bones.leftToes && bones.leftFoot){
+        var toe = new THREE.Vector3(), foot = new THREE.Vector3();
+        bones.leftToes.getWorldPosition(toe);
+        bones.leftFoot.getWorldPosition(foot);
+        flip = toe.z < foot.z;
+      }
+      log("モデルの正面: " + (flip ? "-Z向きだったので180°回して+Zに合わせた" : "+Z向き"));
+      var inner = new THREE.Group();
+      inner.add(model);
+      if (flip) inner.rotation.y = Math.PI;
+      var wrapper = new THREE.Group();
+      wrapper.add(inner);
+      wrapper.scale.setScalar(scale);
+      wrapper.position.y = -box.min.y * scale;
+      /* swap primitive -> VRM */
+      charaHolder.remove(primitiveChara);
+      charaHolder.add(wrapper);
+      vrm.bones = bones;
+      vrm.rest = rest;
+      vrm.status = "ready";
+      setModelStatus("みーちゃん（VRM）を読み込んだよ✨");
+      log("VRMモデル表示OK。歩行アニメーションをボーンに適用中");
+    }).catch(function(err){
+      vrmFail("ボーン取得失敗: " + ((err && err.message) || err));
+    });
+  }
+
+  /* walk pose on VRM humanoid bones (model-local front = -Z before flip) */
+  var VDEG = Math.PI / 180;
+  function applyVRMWalk(phase, b){
+    var bn = vrm.bones, rest = vrm.rest;
+    var s = Math.sin(phase);
+    function set(name, x, y, z){
+      var bone = bn[name]; if (!bone) return;
+      var r = rest[name].rot;
+      bone.rotation.set(r.x + x, r.y + y, r.z + z);
+    }
+    var legSwing = 28 * VDEG * b;
+    var kneeL = 45 * VDEG * Math.pow(Math.max(0, Math.cos(phase - 0.4)), 1.5) * b;
+    var kneeR = 45 * VDEG * Math.pow(Math.max(0, Math.cos(phase + Math.PI - 0.4)), 1.5) * b;
+    set("leftUpperLeg",   s * legSwing, 0, 0);
+    set("rightUpperLeg", -s * legSwing, 0, 0);
+    set("leftLowerLeg",  -kneeL, 0, 0);
+    set("rightLowerLeg", -kneeR, 0, 0);
+    set("leftFoot",  -( s * legSwing - kneeL) * 0.55, 0, 0);
+    set("rightFoot", -(-s * legSwing - kneeR) * 0.55, 0, 0);
+    /* arms: down from T-pose, swing opposite the legs */
+    var armDown = 70 * VDEG, armSwing = 20 * VDEG * b;
+    set("leftUpperArm",  -s * armSwing, 0,  armDown);
+    set("rightUpperArm",  s * armSwing, 0, -armDown);
+    set("leftLowerArm",  0.28 + 0.30 * Math.max(0, -s) * b, 0, 0);
+    set("rightLowerArm", 0.28 + 0.30 * Math.max(0,  s) * b, 0, 0);
+    /* torso counter-twist, head steadies */
+    set("hips", 0, s * 8 * VDEG * b, s * 2.5 * VDEG * b);
+    set("spine", 0, -s * 3 * VDEG * b, 0);
+    set("chest", 0, -s * 3 * VDEG * b, 0);
+    set("upperChest", 0, -s * 2 * VDEG * b, 0);
+    set("neck", Math.cos(2 * phase) * 2 * VDEG * b, s * 3 * VDEG * b, 0);
+    set("head", Math.cos(2 * phase - 0.5) * 1.5 * VDEG * b, 0, 0);
+    if (bn.hips){
+      bn.hips.position.set(
+        rest.hips.pos.x + s * 0.015 * b / vrm.scale,
+        rest.hips.pos.y - 0.025 * Math.cos(2 * phase) * b / vrm.scale,
+        rest.hips.pos.z
+      );
+    }
+  }
+
   var PLACEABLES = {
-    cube:  { label: "1mの立方体",       height: 1.0, build: makeCube },
-    chara: { label: "140cmキャラ代わり", height: 1.4, build: makeChara }
+    cube:  { label: "1mの立方体",   height: 1.0, build: makeCube },
+    chara: { label: "みーちゃん",   height: 1.4, build: makeCharaContainer }
   };
   var currentKind = "cube";
   var placed = null;          /* group currently in scene */
@@ -582,16 +760,22 @@
     walkBlend += (target - walkBlend) * Math.min(1, dt * 4);
     if (Math.abs(target - walkBlend) < 0.001) walkBlend = target;
     walkPhase = (walkPhase + dt * Math.PI * 2 / WALK_PERIOD) % (Math.PI * 2);
-    if (placed && placed.userData.rig) applyWalkPose(placed.userData.rig, walkPhase, walkBlend);
+    if (currentKind === "chara" && vrm.status === "ready" && vrm.bones){
+      applyVRMWalk(walkPhase, walkBlend);
+    } else if (primitiveChara && primitiveChara.userData.rig){
+      applyWalkPose(primitiveChara.userData.rig, walkPhase, walkBlend);
+    }
   }
 
+  var builtCache = {};
   function setKind(kind){
     currentKind = kind;
     $("segCube").setAttribute("aria-pressed", kind === "cube" ? "true" : "false");
     $("segChara").setAttribute("aria-pressed", kind === "chara" ? "true" : "false");
     $("walkBtn").disabled = kind !== "chara";
     if (placed) scene.remove(placed);
-    placed = PLACEABLES[kind].build();
+    if (!builtCache[kind]) builtCache[kind] = PLACEABLES[kind].build();
+    placed = builtCache[kind];
     placed.position.copy(placedPos);
     placed.visible = !renderer.xr.isPresenting || placedInAR;
     scene.add(placed);
